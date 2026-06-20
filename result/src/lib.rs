@@ -37,6 +37,8 @@ pub mod types;
 
 // Re-export the main types and traits for convenience, and for backwards
 // compatibility.
+#[cfg(feature = "inner-instructions")]
+pub use types::{ExecutedAccount, ExecutedInstruction};
 pub use {
     check::{AccountCheckBuilder, Check},
     compare::Compare,

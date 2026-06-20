@@ -463,7 +463,10 @@ pub use mollusk_svm_result as result;
 use mollusk_svm_result::Compare;
 #[cfg(feature = "precompiles")]
 use solana_precompile_error::PrecompileError;
-#[cfg(feature = "invocation-inspect-callback")]
+#[cfg(any(
+    feature = "invocation-inspect-callback",
+    feature = "inner-instructions"
+))]
 use solana_transaction_context::instruction_accounts::InstructionAccount;
 use {
     crate::{
@@ -508,8 +511,11 @@ use {
 };
 #[cfg(feature = "inner-instructions")]
 use {
+    mollusk_svm_result::{ExecutedAccount, ExecutedInstruction},
     solana_message::compiled_instruction::CompiledInstruction,
+    solana_transaction_context::instruction::InstructionFrame,
     solana_transaction_status_client_types::InnerInstruction,
+    std::borrow::Cow,
 };
 
 pub(crate) const DEFAULT_LOADER_KEY: Pubkey = solana_sdk_ids::bpf_loader_upgradeable::id();
@@ -682,6 +688,12 @@ struct MessageResult {
     /// was called.
     #[cfg(feature = "inner-instructions")]
     pub inner_instructions: Vec<Vec<InnerInstruction>>,
+    /// The full execution trace: every frame with resolved program id and
+    /// per-frame account privileges. Built alongside `inner_instructions` from
+    /// the same instruction trace, but retains the privileges that the
+    /// RPC-shaped `inner_instructions` format drops.
+    #[cfg(feature = "inner-instructions")]
+    pub execution_trace: Vec<ExecutedInstruction>,
     /// The compiled message used to execute the transaction.
     ///
     /// This can be used to map account indices in inner instructions back to
@@ -715,6 +727,38 @@ impl MessageResult {
                 }
             }
             _ => unreachable!(), // Mollusk only uses `InstructionError` variant.
+        }
+    }
+
+    /// Map a whole-message result onto a single instruction's result.
+    ///
+    /// `process_instruction` and each `process_instruction_chain` element run
+    /// exactly one instruction per message, so the message's first (and only)
+    /// inner-instruction group becomes the instruction's inner instructions,
+    /// and the flat execution trace carries over whole. Centralizing this here
+    /// keeps the trace-field mapping in one place across both call sites.
+    fn into_instruction_result(
+        self,
+        resulting_accounts: Vec<(Pubkey, Account)>,
+    ) -> InstructionResult {
+        let raw_result = self.raw_result.map_err(MessageResult::extract_ix_err);
+        InstructionResult {
+            compute_units_consumed: self.compute_units_consumed,
+            execution_time: self.execution_time,
+            program_result: raw_result.clone().into(),
+            raw_result,
+            return_data: self.return_data,
+            resulting_accounts,
+            #[cfg(feature = "inner-instructions")]
+            inner_instructions: self
+                .inner_instructions
+                .into_iter()
+                .next()
+                .unwrap_or_default(),
+            #[cfg(feature = "inner-instructions")]
+            execution_trace: self.execution_trace,
+            #[cfg(feature = "inner-instructions")]
+            message: self.message,
         }
     }
 }
@@ -917,36 +961,28 @@ impl Mollusk {
     }
 
     #[cfg(feature = "inner-instructions")]
-    fn deconstruct_inner_instructions(
+    fn deconstruct_traces(
         transaction_context: &mut TransactionContext,
-    ) -> Vec<Vec<InnerInstruction>> {
+    ) -> (Vec<Vec<InnerInstruction>>, Vec<ExecutedInstruction>) {
+        // Snapshot the account keys before consuming the trace: the trace
+        // borrows the context, so resolving indices to pubkeys has to happen
+        // against an owned table rather than the live context.
+        let account_keys: Vec<Pubkey> = (0..transaction_context.get_number_of_accounts())
+            .map(|index| {
+                transaction_context
+                    .get_key_of_account_at_index(index)
+                    .copied()
+                    .unwrap_or_default()
+            })
+            .collect();
+
         let (frames, accounts, data) = transaction_context.take_instruction_trace();
-        let mut all_inner_instructions: Vec<Vec<InnerInstruction>> = Vec::new();
-
-        for (i, frame) in frames.iter().enumerate() {
-            let stack_height = frame.nesting_level.saturating_add(1);
-
-            if stack_height == 1 {
-                // Top-level instruction: start a new empty group for its inner instructions.
-                all_inner_instructions.push(Vec::new());
-            } else if let Some(last_group) = all_inner_instructions.last_mut() {
-                // Inner instruction (CPI): add to the current group.
-                let inner_instruction = InnerInstruction {
-                    instruction: CompiledInstruction::new_from_raw_parts(
-                        frame.program_account_index_in_tx as u8,
-                        data[i].to_vec(),
-                        accounts[i]
-                            .iter()
-                            .map(|acc| acc.index_in_transaction as u8)
-                            .collect(),
-                    ),
-                    stack_height: Some(u32::from(stack_height)),
-                };
-                last_group.push(inner_instruction);
-            }
-        }
-
-        all_inner_instructions
+        build_traces(&frames, &accounts, &data, |index| {
+            account_keys
+                .get(index as usize)
+                .copied()
+                .unwrap_or_default()
+        })
     }
 
     fn deconstruct_resulting_accounts(
@@ -1092,7 +1128,7 @@ impl Mollusk {
         let return_data = transaction_context.get_return_data().1.to_vec();
 
         #[cfg(feature = "inner-instructions")]
-        let inner_instructions = Self::deconstruct_inner_instructions(transaction_context);
+        let (inner_instructions, execution_trace) = Self::deconstruct_traces(transaction_context);
 
         MessageResult {
             compute_units_consumed,
@@ -1101,6 +1137,8 @@ impl Mollusk {
             return_data,
             #[cfg(feature = "inner-instructions")]
             inner_instructions,
+            #[cfg(feature = "inner-instructions")]
+            execution_trace,
             #[cfg(feature = "inner-instructions")]
             message: Some(sanitized_message.clone()),
         }
@@ -1133,26 +1171,7 @@ impl Mollusk {
             accounts.to_vec()
         };
 
-        let raw_result = message_result
-            .raw_result
-            .map_err(MessageResult::extract_ix_err);
-
-        let this_result = InstructionResult {
-            compute_units_consumed: message_result.compute_units_consumed,
-            execution_time: message_result.execution_time,
-            program_result: raw_result.clone().into(),
-            raw_result,
-            return_data: message_result.return_data,
-            resulting_accounts,
-            #[cfg(feature = "inner-instructions")]
-            inner_instructions: message_result
-                .inner_instructions
-                .into_iter()
-                .next()
-                .unwrap_or_default(),
-            #[cfg(feature = "inner-instructions")]
-            message: message_result.message,
-        };
+        let this_result = message_result.into_instruction_result(resulting_accounts);
 
         #[cfg(any(feature = "fuzz", feature = "fuzz-fd"))]
         fuzz::generate_fixtures_from_mollusk_test(self, instruction, accounts, &this_result);
@@ -1213,26 +1232,7 @@ impl Mollusk {
             accounts.to_vec()
         };
 
-        let raw_result = message_result
-            .raw_result
-            .map_err(MessageResult::extract_ix_err);
-
-        let result = InstructionResult {
-            compute_units_consumed: message_result.compute_units_consumed,
-            execution_time: message_result.execution_time,
-            program_result: raw_result.clone().into(),
-            raw_result,
-            return_data: message_result.return_data,
-            resulting_accounts,
-            #[cfg(feature = "inner-instructions")]
-            inner_instructions: message_result
-                .inner_instructions
-                .into_iter()
-                .next()
-                .unwrap_or_default(),
-            #[cfg(feature = "inner-instructions")]
-            message: message_result.message,
-        };
+        let result = message_result.into_instruction_result(resulting_accounts);
 
         #[cfg(any(feature = "fuzz", feature = "fuzz-fd"))]
         fuzz::generate_fixtures_from_mollusk_test(self, instruction, accounts, &result);
@@ -1384,6 +1384,8 @@ impl Mollusk {
             resulting_accounts,
             #[cfg(feature = "inner-instructions")]
             inner_instructions: message_result.inner_instructions,
+            #[cfg(feature = "inner-instructions")]
+            execution_trace: message_result.execution_trace,
             #[cfg(feature = "inner-instructions")]
             message: message_result.message,
         }
@@ -1964,5 +1966,158 @@ impl<AS: AccountStore> MolluskContext<AS> {
         );
         self.consume_transaction_result(&result);
         result
+    }
+}
+
+/// Build both views of the instruction trace from one pass over the executor's
+/// frames: the RPC-shaped `inner_instructions` (CPIs only, accounts as bare
+/// indices) and the privilege-preserving `execution_trace` (every frame, with
+/// each account resolved to its pubkey and per-frame
+/// `is_signer`/`is_writable`).
+///
+/// Pure: the caller resolves account indices via `key_of`, so this is testable
+/// on synthetic frames without a live `TransactionContext`.
+#[cfg(feature = "inner-instructions")]
+fn build_traces(
+    frames: &[InstructionFrame],
+    accounts: &[Box<[InstructionAccount]>],
+    data: &[Cow<[u8]>],
+    key_of: impl Fn(IndexOfAccount) -> Pubkey,
+) -> (Vec<Vec<InnerInstruction>>, Vec<ExecutedInstruction>) {
+    let mut inner_instructions: Vec<Vec<InnerInstruction>> = Vec::new();
+    let mut execution_trace: Vec<ExecutedInstruction> = Vec::new();
+
+    for (i, frame) in frames.iter().enumerate() {
+        let stack_height = frame.nesting_level.saturating_add(1);
+
+        // execution_trace keeps every frame, top-level included, with each
+        // account resolved to its pubkey and its per-frame privileges intact.
+        execution_trace.push(ExecutedInstruction {
+            stack_height: u32::from(stack_height),
+            program_id: key_of(frame.program_account_index_in_tx),
+            accounts: accounts[i]
+                .iter()
+                .map(|acc| ExecutedAccount {
+                    pubkey: key_of(acc.index_in_transaction),
+                    is_signer: acc.is_signer(),
+                    is_writable: acc.is_writable(),
+                })
+                .collect(),
+            data: data[i].to_vec(),
+        });
+
+        // inner_instructions: CPIs grouped under their top-level instruction,
+        // accounts as bare indices (the RPC `CompiledInstruction` shape).
+        if stack_height == 1 {
+            inner_instructions.push(Vec::new());
+        } else if let Some(last_group) = inner_instructions.last_mut() {
+            last_group.push(InnerInstruction {
+                instruction: CompiledInstruction::new_from_raw_parts(
+                    frame.program_account_index_in_tx as u8,
+                    data[i].to_vec(),
+                    accounts[i]
+                        .iter()
+                        .map(|acc| acc.index_in_transaction as u8)
+                        .collect(),
+                ),
+                stack_height: Some(u32::from(stack_height)),
+            });
+        }
+    }
+
+    (inner_instructions, execution_trace)
+}
+
+#[cfg(all(test, feature = "inner-instructions"))]
+mod trace_tests {
+    use super::*;
+
+    fn frame(nesting_level: u16, program_account_index_in_tx: u16) -> InstructionFrame {
+        InstructionFrame {
+            nesting_level,
+            program_account_index_in_tx,
+            ..Default::default()
+        }
+    }
+
+    fn acct(index: IndexOfAccount, is_signer: bool, is_writable: bool) -> InstructionAccount {
+        InstructionAccount::new(index, is_signer, is_writable)
+    }
+
+    /// Deterministic index -> pubkey table for synthetic traces.
+    fn key(index: IndexOfAccount) -> Pubkey {
+        Pubkey::new_from_array([index as u8; 32])
+    }
+
+    #[test]
+    fn execution_trace_retains_per_frame_privileges_including_invoke_signed() {
+        // A top-level instruction (stack height 1) that makes one CPI (stack
+        // height 2). In the CPI, account index 1 signs via `invoke_signed`:
+        // exactly the privilege the RPC `inner_instructions` shape discards.
+        let frames = vec![frame(0, 3), frame(1, 4)];
+        let accounts: Vec<Box<[InstructionAccount]>> = vec![
+            vec![acct(0, true, true), acct(1, false, true)].into_boxed_slice(),
+            vec![acct(1, true, true), acct(2, false, true)].into_boxed_slice(),
+        ];
+        let data: Vec<Cow<[u8]>> = vec![Cow::Owned(vec![1, 2, 3]), Cow::Owned(vec![9])];
+
+        let (inner, trace) = build_traces(&frames, &accounts, &data, key);
+
+        // The execution trace keeps EVERY frame, top-level included.
+        assert_eq!(trace.len(), 2);
+
+        assert_eq!(trace[0].stack_height, 1);
+        assert_eq!(trace[0].program_id, key(3));
+        assert_eq!(trace[0].data, vec![1, 2, 3]);
+        assert_eq!(
+            trace[0].accounts,
+            vec![
+                ExecutedAccount {
+                    pubkey: key(0),
+                    is_signer: true,
+                    is_writable: true
+                },
+                ExecutedAccount {
+                    pubkey: key(1),
+                    is_signer: false,
+                    is_writable: true
+                },
+            ]
+        );
+
+        // The headline: in the inner frame, account index 1 keeps is_signer.
+        assert_eq!(trace[1].stack_height, 2);
+        assert_eq!(trace[1].program_id, key(4));
+        assert_eq!(trace[1].data, vec![9]);
+        let inner_signer = &trace[1].accounts[0];
+        assert_eq!(inner_signer.pubkey, key(1));
+        assert!(
+            inner_signer.is_signer,
+            "the invoke_signed signer must survive in the execution trace"
+        );
+        assert!(inner_signer.is_writable);
+
+        // inner_instructions: one group for the one top-level instruction,
+        // holding the single CPI -- and it carries only indices, no privileges.
+        assert_eq!(inner.len(), 1);
+        assert_eq!(inner[0].len(), 1);
+        assert_eq!(inner[0][0].instruction.program_id_index, 4);
+        assert_eq!(inner[0][0].instruction.accounts, vec![1, 2]);
+        assert_eq!(inner[0][0].stack_height, Some(2));
+    }
+
+    #[test]
+    fn top_level_only_produces_an_empty_inner_group() {
+        let frames = vec![frame(0, 2)];
+        let accounts: Vec<Box<[InstructionAccount]>> =
+            vec![vec![acct(0, true, true)].into_boxed_slice()];
+        let data: Vec<Cow<[u8]>> = vec![Cow::Owned(vec![])];
+
+        let (inner, trace) = build_traces(&frames, &accounts, &data, key);
+
+        assert_eq!(trace.len(), 1);
+        assert_eq!(trace[0].stack_height, 1);
+        // A top-level instruction with no CPIs: one group, and it is empty.
+        assert_eq!(inner, vec![Vec::<InnerInstruction>::new()]);
     }
 }

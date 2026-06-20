@@ -54,6 +54,8 @@ impl From<&mollusk_svm_fuzz_fixture::effects::Effects> for InstructionResult {
             #[cfg(feature = "inner-instructions")]
             inner_instructions: vec![],
             #[cfg(feature = "inner-instructions")]
+            execution_trace: vec![],
+            #[cfg(feature = "inner-instructions")]
             message: None,
         }
     }

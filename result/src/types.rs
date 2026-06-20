@@ -46,6 +46,43 @@ impl From<Result<(), InstructionError>> for ProgramResult {
     }
 }
 
+/// A single account as it appeared in one executed instruction frame.
+///
+/// Carries the per-frame privileges (`is_signer`/`is_writable`) that the
+/// RPC-shaped `inner_instructions`/`CompiledInstruction` representation
+/// discards: there, an inner account is just an index, so the
+/// caller-conferred signer bit (notably the `invoke_signed` PDA signer) is
+/// lost at the API boundary even though the executor held it.
+#[cfg(feature = "inner-instructions")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutedAccount {
+    /// The account's pubkey, resolved from its transaction-wide index.
+    pub pubkey: Pubkey,
+    /// Whether this account signed for this frame (CPI signers included).
+    pub is_signer: bool,
+    /// Whether this account was writable in this frame.
+    pub is_writable: bool,
+}
+
+/// One frame of the execution trace: a top-level instruction or a CPI.
+///
+/// Unlike [`InstructionResult::inner_instructions`], the execution trace
+/// retains the top-level frame (`stack_height == 1`) and resolves every
+/// account to its pubkey with privileges, so a consumer can reconstruct the
+/// full authority/ownership graph rather than just the CPI call shape.
+#[cfg(feature = "inner-instructions")]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExecutedInstruction {
+    /// 1 for a top-level instruction; increases by one per CPI nesting level.
+    pub stack_height: u32,
+    /// The invoked program's id, resolved from its transaction-wide index.
+    pub program_id: Pubkey,
+    /// The instruction's accounts, in order, with per-frame privileges.
+    pub accounts: Vec<ExecutedAccount>,
+    /// The raw instruction data passed to the program.
+    pub data: Vec<u8>,
+}
+
 /// The overall result of the instruction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct InstructionResult {
@@ -72,6 +109,15 @@ pub struct InstructionResult {
     /// was called.
     #[cfg(feature = "inner-instructions")]
     pub inner_instructions: Vec<InnerInstruction>,
+    /// The full execution trace: every frame (top-level and CPI) with its
+    /// resolved program id and per-frame account privileges.
+    ///
+    /// This is the privilege-preserving companion to `inner_instructions`:
+    /// where that drops account privileges into bare indices, this retains
+    /// them, so the authority/ownership graph (including `invoke_signed`
+    /// signers) can be reconstructed from a Mollusk run.
+    #[cfg(feature = "inner-instructions")]
+    pub execution_trace: Vec<ExecutedInstruction>,
     /// The compiled message used to execute the instruction.
     ///
     /// This can be used to map account indices in inner instructions back to
@@ -94,6 +140,8 @@ impl Default for InstructionResult {
             resulting_accounts: vec![],
             #[cfg(feature = "inner-instructions")]
             inner_instructions: vec![],
+            #[cfg(feature = "inner-instructions")]
+            execution_trace: vec![],
             #[cfg(feature = "inner-instructions")]
             message: None,
         }
@@ -118,7 +166,10 @@ impl InstructionResult {
         self.resulting_accounts = other.resulting_accounts;
         #[cfg(feature = "inner-instructions")]
         {
+            // Each chain element runs in its own transaction context, so these
+            // reflect the most recent element (matching `inner_instructions`).
             self.inner_instructions = other.inner_instructions;
+            self.execution_trace = other.execution_trace;
             self.message = other.message;
         }
     }
@@ -173,6 +224,11 @@ pub struct TransactionResult {
     /// was called.
     #[cfg(feature = "inner-instructions")]
     pub inner_instructions: Vec<Vec<InnerInstruction>>,
+    /// The full execution trace: every frame (top-level and CPI) across all
+    /// instructions, with resolved program ids and per-frame account
+    /// privileges. The privilege-preserving companion to `inner_instructions`.
+    #[cfg(feature = "inner-instructions")]
+    pub execution_trace: Vec<ExecutedInstruction>,
     /// The compiled message used to execute the transaction.
     ///
     /// This can be used to map account indices in inner instructions back to

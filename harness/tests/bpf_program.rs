@@ -483,6 +483,93 @@ fn test_inner_instructions_cpi() {
 
 #[test]
 #[cfg(feature = "inner-instructions")]
+fn test_execution_trace_resolves_inner_frame_directly() {
+    // Same CPI as `test_inner_instructions_cpi`, but read through the
+    // execution trace. The point: the trace hands back the inner frame's
+    // program id and account privileges already resolved, with no detour
+    // through `message.account_keys()` to turn indices into pubkeys.
+    std::env::set_var("SBF_OUT_DIR", "../target/deploy");
+
+    let program_id = Pubkey::new_unique();
+    let cpi_target_program_id = Pubkey::new_unique();
+
+    let mut mollusk = Mollusk::new(&program_id, "test_program_primary");
+    mollusk.add_program_with_loader(
+        &cpi_target_program_id,
+        "test_program_cpi_target",
+        &mollusk_svm::program::loader_keys::LOADER_V3,
+    );
+
+    let data = &[1, 2, 3, 4, 5];
+    let space = data.len();
+    let lamports = mollusk.sysvars.rent.minimum_balance(space);
+
+    let key = Pubkey::new_unique();
+    let account = Account::new(lamports, space, &cpi_target_program_id);
+
+    let instruction = {
+        let mut instruction_data = vec![4];
+        instruction_data.extend_from_slice(cpi_target_program_id.as_ref());
+        instruction_data.extend_from_slice(data);
+        Instruction::new_with_bytes(
+            program_id,
+            &instruction_data,
+            vec![
+                AccountMeta::new(key, true),
+                AccountMeta::new_readonly(cpi_target_program_id, false),
+            ],
+        )
+    };
+
+    let result = mollusk.process_and_validate_instruction(
+        &instruction,
+        &[
+            (key, account.clone()),
+            (
+                cpi_target_program_id,
+                create_program_account_loader_v3(&cpi_target_program_id),
+            ),
+        ],
+        &[Check::success(), Check::inner_instruction_count(1)],
+    );
+
+    // The trace keeps every frame, top-level included.
+    let trace = &result.execution_trace;
+    assert_eq!(trace.len(), 2, "one top-level frame plus one CPI");
+
+    let top = &trace[0];
+    assert_eq!(top.stack_height, 1);
+    assert_eq!(top.program_id, program_id);
+    // The top-level signer/writable privileges survive verbatim.
+    let top_key = top
+        .accounts
+        .iter()
+        .find(|a| a.pubkey == key)
+        .expect("key is a top-level account");
+    assert!(top_key.is_signer, "key signs at the top level");
+    assert!(top_key.is_writable);
+
+    let inner = &trace[1];
+    assert_eq!(inner.stack_height, 2);
+    // Resolved directly: no `account_keys[program_id_index]` indirection.
+    assert_eq!(
+        inner.program_id, cpi_target_program_id,
+        "the inner frame's program id comes back already resolved"
+    );
+    assert_eq!(inner.accounts.len(), 1);
+    let inner_account = &inner.accounts[0];
+    assert_eq!(inner_account.pubkey, key);
+    assert!(
+        inner_account.is_writable,
+        "the WriteData CPI writes the account, and the trace preserves that"
+    );
+    // WriteData (1), then the payload.
+    assert_eq!(inner.data[0], 1u8);
+    assert_eq!(&inner.data[1..], &data[1..]);
+}
+
+#[test]
+#[cfg(feature = "inner-instructions")]
 fn test_inner_instructions_transfer() {
     std::env::set_var("SBF_OUT_DIR", "../target/deploy");
 

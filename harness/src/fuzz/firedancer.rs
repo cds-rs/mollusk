@@ -257,6 +257,8 @@ pub(crate) fn parse_fixture_effects(
         #[cfg(feature = "inner-instructions")]
         inner_instructions: vec![],
         #[cfg(feature = "inner-instructions")]
+        execution_trace: vec![],
+        #[cfg(feature = "inner-instructions")]
         message: None,
     }
 }
